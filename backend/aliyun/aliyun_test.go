@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/aliyun/aliyun-oss-go-sdk/oss"
 	store "github.com/cocosip/sharp-store"
 )
 
@@ -207,25 +208,24 @@ func TestBackendHonorsObjectContractAgainstLocalEndpoint(t *testing.T) {
 }
 
 func TestBackendOperationsHonorCanceledContext(t *testing.T) {
-	backend := New()
 	destination := filepath.Join(t.TempDir(), "downloaded.dcm")
 	operations := []struct {
 		name string
-		run  func(ctx context.Context, values store.ContainerConfig) error
+		run  func(ctx context.Context, backend store.Backend, values store.ContainerConfig) error
 	}{
-		{name: "Exists", run: func(ctx context.Context, values store.ContainerConfig) error {
+		{name: "Exists", run: func(ctx context.Context, backend store.Backend, values store.ContainerConfig) error {
 			_, err := backend.Exists(ctx, store.FileRequest{Config: values, Key: "tenant/file.txt"})
 			return err
 		}},
-		{name: "Delete", run: func(ctx context.Context, values store.ContainerConfig) error {
+		{name: "Delete", run: func(ctx context.Context, backend store.Backend, values store.ContainerConfig) error {
 			_, err := backend.Delete(ctx, store.FileRequest{Config: values, Key: "tenant/file.txt"})
 			return err
 		}},
-		{name: "GetOrNil", run: func(ctx context.Context, values store.ContainerConfig) error {
+		{name: "GetOrNil", run: func(ctx context.Context, backend store.Backend, values store.ContainerConfig) error {
 			_, err := backend.GetOrNil(ctx, store.FileRequest{Config: values, Key: "tenant/file.txt"})
 			return err
 		}},
-		{name: "Download", run: func(ctx context.Context, values store.ContainerConfig) error {
+		{name: "Download", run: func(ctx context.Context, backend store.Backend, values store.ContainerConfig) error {
 			_, err := backend.Download(ctx, store.DownloadRequest{
 				FileRequest: store.FileRequest{Config: values, Key: "tenant/file.txt"},
 				Destination: destination,
@@ -237,41 +237,52 @@ func TestBackendOperationsHonorCanceledContext(t *testing.T) {
 	for _, operation := range operations {
 		t.Run(operation.name, func(t *testing.T) {
 			started := make(chan struct{})
-			release := make(chan struct{})
-			var once sync.Once
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				once.Do(func() { close(started) })
-				<-release
-				writeOSSError(w)
-			}))
-			t.Cleanup(func() {
-				select {
-				case <-release:
-				default:
-					close(release)
-				}
-				server.Close()
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				close(started)
+				// The SDK turns the 404 into a normal "not found" result even
+				// though the request's context has already been canceled.
+				<-r.Context().Done()
+				body := []byte("<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>")
+				return &http.Response{
+					StatusCode:    http.StatusNotFound,
+					Status:        "404 Not Found",
+					Proto:         "HTTP/1.1",
+					ProtoMajor:    1,
+					ProtoMinor:    1,
+					Header:        http.Header{"Content-Type": []string{"application/xml"}},
+					Body:          io.NopCloser(bytes.NewReader(body)),
+					ContentLength: int64(len(body)),
+					Request:       r,
+				}, nil
 			})
-
+			client, err := oss.New("http://oss.example.test", "access", "secret", oss.HTTPClient(&http.Client{Transport: transport}))
+			if err != nil {
+				t.Fatalf("oss.New() error = %v", err)
+			}
 			values := store.ContainerConfig{Values: map[string]string{
-				EndpointKey:        server.URL,
+				EndpointKey:        "http://oss.example.test",
 				BucketKey:          "archive",
 				AccessKeyIDKey:     "access",
 				AccessKeySecretKey: "secret",
 			}}
+			backend := &Backend{}
+			backend.clients.Store(clientKey{endpoint: "http://oss.example.test", accessKeyID: "access", accessKeySecret: "secret"}, client)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- operation.run(ctx, values) }()
+			go func() { done <- operation.run(ctx, backend, values) }()
 			<-started
 			cancel()
-			close(release)
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Fatalf("%s() with canceled context error = %v, want context.Canceled", operation.name, err)
 			}
 		})
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func writeOSSError(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/xml")

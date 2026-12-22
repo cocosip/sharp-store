@@ -90,6 +90,9 @@ func (b *Backend) Save(ctx context.Context, r store.SaveRequest) (string, error)
 	if err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	return r.FileID, nil
 }
 func (b *Backend) Delete(ctx context.Context, r store.FileRequest) (bool, error) {
@@ -101,11 +104,23 @@ func (b *Backend) Delete(ctx context.Context, r store.FileRequest) (bool, error)
 		return false, err
 	}
 	exists, err := bucket.IsObjectExist(r.Key, oss.WithContext(ctx))
-	if err != nil || !exists {
+	if err != nil {
 		return false, err
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, nil
+	}
 	err = bucket.DeleteObject(r.Key, oss.WithContext(ctx))
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 func (b *Backend) Exists(ctx context.Context, r store.FileRequest) (bool, error) {
 	if err := ctx.Err(); err != nil {
@@ -115,7 +130,14 @@ func (b *Backend) Exists(ctx context.Context, r store.FileRequest) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return bucket.IsObjectExist(r.Key, oss.WithContext(ctx))
+	exists, err := bucket.IsObjectExist(r.Key, oss.WithContext(ctx))
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 func (b *Backend) Download(ctx context.Context, r store.DownloadRequest) (bool, error) {
 	bucket, err := b.bucket(ctx, r.Config.Values)
@@ -127,9 +149,18 @@ func (b *Backend) Download(ctx context.Context, r store.DownloadRequest) (bool, 
 	}
 	err = bucket.GetObjectToFile(r.Key, r.Destination, oss.WithContext(ctx))
 	if isNotFound(err) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 func (b *Backend) GetOrNil(ctx context.Context, r store.FileRequest) (io.ReadCloser, error) {
 	if err := ctx.Err(); err != nil {
@@ -141,9 +172,21 @@ func (b *Backend) GetOrNil(ctx context.Context, r store.FileRequest) (io.ReadClo
 	}
 	reader, err := bucket.GetObject(r.Key, oss.WithContext(ctx))
 	if isNotFound(err) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, nil
 	}
-	return reader, err
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		if reader != nil {
+			_ = reader.Close()
+		}
+		return nil, err
+	}
+	return reader, nil
 }
 func (b *Backend) AccessURL(ctx context.Context, r store.AccessURLRequest) (string, error) {
 	if r.CheckExists {
